@@ -1,38 +1,136 @@
-name: Build and Release
+name: Render Video From ZIP (5 Jobs + Release)
 
 on:
-  push:
-    paths:
-      - 'SimpleStreak.zip'
-      - '.github/workflows/build.yml'
   workflow_dispatch:
+    inputs:
+      zip_path:
+        description: 'Đường dẫn file ZIP trong repo'
+        required: true
+        default: 'LaiSuatKepToan11_Remotion_Project.zip'
+      release_tag:
+        description: 'Tag GitHub Release (để trống sẽ tự tạo v1.0-runN)'
+        required: false
+        default: ''
 
 permissions:
   contents: write
 
 jobs:
-  build:
+  render-chunks:
+    name: Render Chunk ${{ matrix.chunk + 1 }}/5 (${{ matrix.frames }})
     runs-on: ubuntu-latest
+    strategy:
+      fail-fast: true
+      matrix:
+        include:
+          - chunk: 0
+            frames: '0-785'
+          - chunk: 1
+            frames: '786-1571'
+          - chunk: 2
+            frames: '1572-2357'
+          - chunk: 3
+            frames: '2358-3143'
+          - chunk: 4
+            frames: '3144-3929'
+
     steps:
-      - uses: actions/checkout@v7
+      - name: Checkout repository
+        uses: actions/checkout@v4
 
-      - uses: actions/setup-java@v6
+      - name: Setup Node.js 20
+        uses: actions/setup-node@v4
         with:
-          distribution: temurin
-          java-version: '25'
+          node-version: '20'
 
-      - name: Giải nén
-        run: unzip -q SimpleStreak.zip -d "$RUNNER_TEMP/src"
+      - name: Unzip project & install dependencies
+        run: |
+          ZIP_FILE="${{ github.event.inputs.zip_path || 'LaiSuatKepToan11_Remotion_Project.zip' }}"
+          mkdir -p project
+          unzip -q "$ZIP_FILE" -d project
+          cd project
+          npm ci --no-audit --no-fund
 
-      - name: Build
-        run: mvn -B clean package -f "$RUNNER_TEMP/src/SimpleStreak/pom.xml"
+      - name: Render video chunk ${{ matrix.chunk }} (frames ${{ matrix.frames }})
+        working-directory: project
+        run: |
+          mkdir -p out
+          npx remotion render src/index.ts LaiSuatKepToan11 "out/chunk-${{ matrix.chunk }}.mp4" \
+            --frames="${{ matrix.frames }}" \
+            --muted \
+            --codec=h264 \
+            --pixel-format=yuv420p \
+            --crf=18 \
+            --concurrency=100%
 
-      - name: Đăng lên Releases
+      - name: Upload rendered chunk ${{ matrix.chunk }}
+        uses: actions/upload-artifact@v4
+        with:
+          name: chunk-${{ matrix.chunk }}
+          path: project/out/chunk-${{ matrix.chunk }}.mp4
+          retention-days: 3
+
+  merge-and-release:
+    name: Merge 5 Chunks + Audio & Publish Release
+    needs: render-chunks
+    runs-on: ubuntu-latest
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Extract audio from ZIP
+        run: |
+          ZIP_FILE="${{ github.event.inputs.zip_path || 'LaiSuatKepToan11_Remotion_Project.zip' }}"
+          mkdir -p project
+          unzip -q "$ZIP_FILE" "public/voice.mp3" -d project
+
+      - name: Download all 5 rendered chunks
+        uses: actions/download-artifact@v4
+        with:
+          pattern: chunk-*
+          path: chunks
+          merge-multiple: true
+
+      - name: Merge video chunks and mux audio
+        run: |
+          mkdir -p out
+          ls -lh chunks/
+          cat << 'EOF' > chunks/concat.txt
+          file 'chunk-0.mp4'
+          file 'chunk-1.mp4'
+          file 'chunk-2.mp4'
+          file 'chunk-3.mp4'
+          file 'chunk-4.mp4'
+          EOF
+
+          ffmpeg -y \
+            -f concat -safe 0 -i chunks/concat.txt \
+            -i project/public/voice.mp3 \
+            -map 0:v:0 -map 1:a:0 \
+            -c:v copy \
+            -c:a aac -b:a 192k \
+            -movflags +faststart \
+            out/LaiSuatKepToan11.mp4
+
+          ffprobe -v error -show_entries format=duration,size -of default=noprint_wrappers=1 out/LaiSuatKepToan11.mp4
+
+      - name: Upload final MP4 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: LaiSuatKepToan11-final-mp4
+          path: out/LaiSuatKepToan11.mp4
+          retention-days: 7
+
+      - name: Create GitHub Release with final MP4
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
-          gh release create "build-${GITHUB_RUN_NUMBER}" \
-            "$RUNNER_TEMP"/src/SimpleStreak/target/SimpleStreak-*.jar \
-            --target "$GITHUB_SHA" \
-            --title "SimpleStreak build ${GITHUB_RUN_NUMBER}" \
-            --notes "Build tự động từ SimpleStreak.zip"
+          TAG="${{ github.event.inputs.release_tag }}"
+          if [ -z "$TAG" ]; then
+            TAG="v1.0-run${{ github.run_number }}"
+          fi
+
+          gh release create "$TAG" out/LaiSuatKepToan11.mp4 \
+            --title "Video STEM Toán 11 - Lãi suất kép ($TAG)" \
+            --notes "Video 1080x1920 @ 30fps (3930 frames, 131.0s) được render song song bằng 5 GitHub Actions jobs từ file ZIP và ghép âm thanh gốc \`public/voice.mp3\`."
